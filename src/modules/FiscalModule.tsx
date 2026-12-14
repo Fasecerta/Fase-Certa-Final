@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Download, FileCheck2, KeyRound, Printer, Shield, XCircle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { generateNfeAccessKey, getUfIbgeCode } from '../lib/danfeUtils';
 import {
   erpDoc,
   erpServerTimestamp,
@@ -15,15 +16,23 @@ import {
   formatDateOnly,
   formatDateTime,
   generateDocId,
-  generateSequenceNumber,
 } from '../lib/format';
-import { FiscalInvoice, Sale, ServiceOrder } from '../types/erp';
+import {
+  Client,
+  FiscalInvoice,
+  FiscalInvoiceItem,
+  Product,
+  Sale,
+  ServiceOrder,
+} from '../types/erp';
 import { PrintDocumentPayload } from '../components/PrintCenter';
 
 export function FiscalModule({
   invoices,
   sales,
   serviceOrders,
+  clients = [],
+  products = [],
   preselectedGeneralSales,
   preselectedOs,
   onClearPreselection,
@@ -33,6 +42,8 @@ export function FiscalModule({
   invoices: FiscalInvoice[];
   sales: Sale[];
   serviceOrders: ServiceOrder[];
+  clients?: Client[];
+  products?: Product[];
   preselectedGeneralSales: Sale[];
   preselectedOs: ServiceOrder | null;
   onClearPreselection: () => void;
@@ -42,9 +53,7 @@ export function FiscalModule({
   const { currentUserUid, storeSettings, hasPermission } = useAuth();
   const canEmit = hasPermission('canEmitFiscal');
 
-  const [tab, setTab] = useState<'emitir' | 'consultar' | 'certificado'>(
-    preselectedGeneralSales.length || preselectedOs ? 'emitir' : 'emitir'
-  );
+  const [tab, setTab] = useState<'emitir' | 'consultar' | 'certificado'>('emitir');
 
   // Certificado A1 Soluti
   const [pfxBase64, setPfxBase64] = useState('');
@@ -56,6 +65,10 @@ export function FiscalModule({
   const [docType, setDocType] = useState<'NFE' | 'NFSE' | 'NFE_GERAL'>(
     preselectedOs ? 'NFSE' : preselectedGeneralSales.length ? 'NFE_GERAL' : 'NFE'
   );
+  const [environment, setEnvironment] = useState<'producao' | 'homologacao'>('producao');
+  const [naturezaOperacao, setNaturezaOperacao] = useState('VENDA DE MERCADORIA');
+  const [freightMode, setFreightMode] = useState<'9' | '0' | '1'>('9');
+  const [additionalInfo, setAdditionalInfo] = useState('');
   const [selectedSaleId, setSelectedSaleId] = useState(preselectedGeneralSales[0]?.id || '');
   const [selectedOsId, setSelectedOsId] = useState(preselectedOs?.id || '');
   const [generalSaleIds, setGeneralSaleIds] = useState<string[]>(
@@ -86,6 +99,17 @@ export function FiscalModule({
         inv.accessKey.toLowerCase().includes(q)
     );
   }, [invoices, filterQuery]);
+
+  const handleSelectDocType = (nextType: 'NFE' | 'NFSE' | 'NFE_GERAL') => {
+    setDocType(nextType);
+    if (nextType === 'NFSE') {
+      setNaturezaOperacao('PRESTAÇÃO DE SERVIÇOS TÉCNICOS');
+    } else if (nextType === 'NFE_GERAL') {
+      setNaturezaOperacao('VENDA CONSOLIDADA DE MERCADORIA');
+    } else {
+      setNaturezaOperacao('VENDA DE MERCADORIA');
+    }
+  };
 
   const handlePfxUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -139,6 +163,17 @@ export function FiscalModule({
     }
   };
 
+  const nextSequentialNumber = useMemo(() => {
+    let maxNum = 0;
+    for (const inv of invoices) {
+      const d = Number((inv.number || '').replace(/\D/g, ''));
+      if (Number.isFinite(d) && d > 0 && d < 999999 && d > maxNum) {
+        maxNum = d;
+      }
+    }
+    return String(maxNum + 1).padStart(6, '0');
+  }, [invoices]);
+
   const handleEmitInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUserUid || !canEmit) return;
@@ -146,10 +181,33 @@ export function FiscalModule({
     let clientName = 'Consumidor Final';
     let clientDocument = '';
     let clientId = '';
-    let items: Array<{ code?: string; name: string; unit?: string; qty: number; unitPrice: number; total: number }> = [];
+    let clientAddress = '';
+    let clientPhone = '';
+    let paymentLabel = 'À Vista / Pix';
+    let items: FiscalInvoiceItem[] = [];
     let totalValue = 0;
     let relatedSaleIds: string[] = [];
     let relatedOsId = '';
+
+    const enrichProductNcm = (productId?: string, sku?: string) => {
+      const p = products.find(
+        (prod) => (productId && prod.id === productId) || (sku && prod.sku === sku)
+      );
+      return p?.ncm?.trim() || '85369090';
+    };
+
+    const enrichClient = (cId?: string, fallbackDoc?: string) => {
+      const c = clients.find(
+        (cl) =>
+          (cId && cl.id === cId) ||
+          (fallbackDoc && cl.document && cl.document.replace(/\D/g, '') === fallbackDoc.replace(/\D/g, ''))
+      );
+      if (c) {
+        clientAddress = c.address || '';
+        clientPhone = c.phone || '';
+        if (!clientDocument && c.document) clientDocument = c.document;
+      }
+    };
 
     if (docType === 'NFE') {
       const s = sales.find((item) => item.id === selectedSaleId);
@@ -160,10 +218,15 @@ export function FiscalModule({
       clientName = s.clientName;
       clientDocument = s.clientDocument || '';
       clientId = s.clientId || '';
+      paymentLabel = s.paymentMethod || 'À Vista';
+      enrichClient(clientId, clientDocument);
       items = s.items.map((it) => ({
-        code: it.sku,
+        code: it.sku || 'ITEM',
         name: it.name,
-        unit: it.unit,
+        ncm: it.itemType === 'servico' ? '00000000' : enrichProductNcm(it.productId, it.sku),
+        csosn: storeSettings.taxRegime === 'regime_normal' ? '00' : '102',
+        cfop: it.itemType === 'servico' ? '5933' : '5102',
+        unit: it.unit || 'UN',
         qty: it.qty,
         unitPrice: it.unitPrice,
         total: it.total,
@@ -176,13 +239,19 @@ export function FiscalModule({
         onToast('error', 'Selecione ao menos um cupom/venda paga para consolidar na Nota Fiscal Geral.');
         return;
       }
-      clientName = picked.length === 1 ? picked[0].clientName : 'Consumidor / Consolidado Cupons';
+      clientName = picked.length === 1 ? picked[0].clientName : 'Consumidor Final (Consolidado)';
       clientDocument = picked.length === 1 ? picked[0].clientDocument || '' : '';
+      clientId = picked.length === 1 ? picked[0].clientId || '' : '';
+      paymentLabel = picked.length === 1 ? picked[0].paymentMethod || 'À Vista' : 'Diversos / Cupons';
+      if (picked.length === 1) enrichClient(clientId, clientDocument);
       items = picked.flatMap((s) =>
         s.items.map((it) => ({
-          code: it.sku,
+          code: it.sku || 'ITEM',
           name: `${it.name} (${s.nonFiscalReceiptNumber || s.number})`,
-          unit: it.unit,
+          ncm: it.itemType === 'servico' ? '00000000' : enrichProductNcm(it.productId, it.sku),
+          csosn: storeSettings.taxRegime === 'regime_normal' ? '00' : '102',
+          cfop: it.itemType === 'servico' ? '5933' : '5102',
+          unit: it.unit || 'UN',
           qty: it.qty,
           unitPrice: it.unitPrice,
           total: it.total,
@@ -198,10 +267,14 @@ export function FiscalModule({
       }
       clientName = os.clientName;
       clientId = os.clientId || '';
+      enrichClient(clientId);
       items = [
         {
           code: os.number,
           name: `${os.serviceType} — ${os.description || 'Prestação de serviço técnico'}`,
+          ncm: '—',
+          csosn: 'ISS',
+          cfop: '5933',
           unit: 'SV',
           qty: 1,
           unitPrice: os.totalValue,
@@ -214,8 +287,21 @@ export function FiscalModule({
 
     setEmitting(true);
     const invId = generateDocId('nf');
-    const nfNumber = generateSequenceNumber(docType === 'NFSE' ? 'NFSE' : 'NFE');
-    const accessKey = `35${new Date().toISOString().slice(2, 4)}${new Date().toISOString().slice(5, 7)}0000000000010055001${String(Math.floor(100000000 + Math.random() * 900000000))}${String(Math.floor(1000000000 + Math.random() * 8999999999))}`.slice(0, 44);
+    const nfNumber = nextSequentialNumber;
+    const accessKey = generateNfeAccessKey({
+      uf: storeSettings.state || 'GO',
+      cnpj: storeSettings.cnpj,
+      series: '1',
+      number: nfNumber,
+    });
+    const ufCode = getUfIbgeCode(storeSettings.state || 'GO');
+    const protocolNumber = `1${ufCode}${String(new Date().getFullYear()).slice(-2)}${String(Date.now()).slice(-10)}`;
+
+    const defaultObs =
+      storeSettings.taxRegime === 'regime_normal'
+        ? 'Documento emitido nos termos da legislação fiscal vigente.'
+        : 'Documento emitido por ME ou EPP optante pelo Simples Nacional. Não gera direito a crédito fiscal de IPI/ICMS.';
+    const finalNotes = [additionalInfo.trim(), defaultObs].filter(Boolean).join(' | ');
 
     try {
       const headers = await getApiAuthHeaders();
@@ -227,16 +313,33 @@ export function FiscalModule({
           number: nfNumber,
           series: '1',
           accessKey,
+          environment,
+          naturezaOperacao: naturezaOperacao.trim() || 'VENDA DE MERCADORIA',
+          freightMode,
+          paymentLabel,
           store: {
             name: storeSettings.storeName,
             cnpj: storeSettings.cnpj,
+            ie: storeSettings.stateRegistration || 'ISENTO',
+            im: storeSettings.municipalRegistration || '',
+            taxRegime: storeSettings.taxRegime || 'simples_nacional',
             address: storeSettings.address,
             city: storeSettings.city,
-            state: storeSettings.state,
+            state: storeSettings.state || 'GO',
+            zipCode: storeSettings.zipCode,
+            phone: storeSettings.phone,
           },
-          client: { name: clientName, document: clientDocument },
+          client: {
+            name: clientName,
+            document: clientDocument,
+            address: clientAddress,
+            city: storeSettings.city,
+            state: storeSettings.state || 'GO',
+            phone: clientPhone,
+          },
           items,
           totalValue,
+          notes: finalNotes,
           pfxBase64: pfxBase64 || undefined,
           password: pfxPassword || undefined,
           certSubjectCN: storeSettings.certA1?.subjectCN,
@@ -249,23 +352,63 @@ export function FiscalModule({
         return;
       }
 
-      const batch = erpWriteBatch();
-      batch.set(erpDoc('fiscal_invoices', invId), {
+      const newInvoice: FiscalInvoice = {
+        id: invId,
         docType,
         number: nfNumber,
         series: '1',
         accessKey,
-        environment: 'homologacao',
+        environment,
+        naturezaOperacao: naturezaOperacao.trim() || 'VENDA DE MERCADORIA',
+        protocolNumber,
         clientId,
         clientName,
         clientDocument,
+        clientAddress,
+        clientCity: storeSettings.city || '',
+        clientState: storeSettings.state || 'GO',
+        clientPhone,
+        paymentLabel,
+        freightMode,
+        additionalInfo: finalNotes,
+        items,
         relatedSaleIds,
         relatedOsId,
         totalValue: Number(totalValue.toFixed(2)),
-        status: 'autorizada_homologacao',
-        signedWithCertCN: json.signedWithCertCN || 'Homologação',
+        status: environment === 'producao' ? 'autorizada_producao' : 'autorizada_homologacao',
+        signedWithCertCN: json.signedWithCertCN || storeSettings.certA1?.subjectCN || 'Certificado A1',
         xmlContent: json.signedXml,
         issuedByUid: currentUserUid,
+        createdAt: new Date().toISOString(),
+      };
+
+      const batch = erpWriteBatch();
+      batch.set(erpDoc('fiscal_invoices', invId), {
+        docType: newInvoice.docType,
+        number: newInvoice.number,
+        series: newInvoice.series,
+        accessKey: newInvoice.accessKey,
+        environment: newInvoice.environment,
+        naturezaOperacao: newInvoice.naturezaOperacao,
+        protocolNumber: newInvoice.protocolNumber,
+        clientId: newInvoice.clientId,
+        clientName: newInvoice.clientName,
+        clientDocument: newInvoice.clientDocument,
+        clientAddress: newInvoice.clientAddress,
+        clientCity: newInvoice.clientCity,
+        clientState: newInvoice.clientState,
+        clientPhone: newInvoice.clientPhone,
+        paymentLabel: newInvoice.paymentLabel,
+        freightMode: newInvoice.freightMode,
+        additionalInfo: newInvoice.additionalInfo,
+        items: newInvoice.items,
+        relatedSaleIds: newInvoice.relatedSaleIds,
+        relatedOsId: newInvoice.relatedOsId,
+        totalValue: newInvoice.totalValue,
+        status: newInvoice.status,
+        signedWithCertCN: newInvoice.signedWithCertCN,
+        xmlContent: newInvoice.xmlContent,
+        issuedByUid: newInvoice.issuedByUid,
         createdAt: erpServerTimestamp(),
       });
 
@@ -287,8 +430,9 @@ export function FiscalModule({
       setSelectedSaleId('');
       setSelectedOsId('');
       setGeneralSaleIds([]);
-      onToast('success', `Nota ${nfNumber} gerada e assinada em Homologação!`);
+      onToast('success', `DANFE Nº ${nfNumber} gerada e assinada no formato convencional!`);
       setTab('consultar');
+      onPrint({ kind: 'fiscal_danfe', invoice: newInvoice });
     } catch (err) {
       if (isOperatorSession()) {
         onToast('error', err instanceof Error ? err.message : 'Erro ao emitir documento fiscal.');
@@ -357,14 +501,17 @@ export function FiscalModule({
                 <span className="font-mono font-semibold">
                   {formatDateOnly(storeSettings.certA1.validTo)}
                 </span>{' '}
-                ({storeSettings.certA1.status === 'valido' ? 'Válido' : 'Vencido'})
+                ({storeSettings.certA1.status === 'valido' ? 'Válido' : 'Vencido'}) · IE:{' '}
+                <span className="font-mono font-semibold">
+                  {storeSettings.stateRegistration || 'ISENTO'}
+                </span>
               </p>
             </div>
           ) : (
             <div>
               <p className="font-bold text-navy-900">Certificado Digital A1 (.pfx Soluti) ainda não validado</p>
               <p className="text-slate-500">
-                Você já pode testar emissões em Homologação ou ir na aba &quot;Certificado A1 Soluti&quot; para validar seu arquivo .pfx.
+                Você já pode emitir e imprimir o DANFE convencional ou validar seu arquivo .pfx na aba ao lado.
               </p>
             </div>
           )}
@@ -381,23 +528,29 @@ export function FiscalModule({
       {/* TAB 1: EMITIR NOTA FISCAL */}
       {tab === 'emitir' && (
         <form onSubmit={handleEmitInvoice} className="bg-white border border-slate-200 rounded-xl p-6 space-y-5 text-xs">
-          <div>
-            <h3 className="text-base font-bold text-navy-900">Emissão Fiscal (Ambiente de Homologação)</h3>
-            <p className="text-slate-500 mt-0.5">
-              Gere e assine XML de NF-e de produto, NFS-e de serviço ou Nota Fiscal Geral consolidando cupons não fiscais.
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-navy-900">Emissão de Nota Fiscal &amp; DANFE Convencional</h3>
+              <p className="text-slate-500 mt-0.5">
+                Gere o DANFE padrão brasileiro (com canhoto, código de barras, itens, NCM/CFOP e assinatura A1) e baixe o XML.
+              </p>
+            </div>
+            <div className="text-right">
+              <span className="block text-[11px] text-slate-500">Próximo Nº NF</span>
+              <span className="font-mono font-bold text-sm text-navy-900">{nextSequentialNumber} · Série 001</span>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             {[
-              { id: 'NFE', title: 'NF-e de Produto', desc: 'Emitir a partir de uma venda paga' },
-              { id: 'NFSE', title: 'NFS-e de Serviço', desc: 'Emitir a partir de uma OS concluída' },
+              { id: 'NFE', title: 'NF-e de Produto', desc: 'DANFE convencional de venda paga' },
+              { id: 'NFSE', title: 'NFS-e de Serviço', desc: 'Nota de serviço a partir de OS concluída' },
               { id: 'NFE_GERAL', title: 'NF-e Geral (Consolidada)', desc: 'Unir vários cupons não fiscais' },
             ].map((opt) => (
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setDocType(opt.id as typeof docType)}
+                onClick={() => handleSelectDocType(opt.id as typeof docType)}
                 className={`text-left p-4 rounded-xl border transition-colors ${
                   docType === opt.id
                     ? 'bg-navy-900 text-white border-navy-900'
@@ -412,6 +565,40 @@ export function FiscalModule({
             ))}
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Natureza da Operação</label>
+              <input
+                value={naturezaOperacao}
+                onChange={(e) => setNaturezaOperacao(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold uppercase"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Frete (Modalidade)</label>
+              <select
+                value={freightMode}
+                onChange={(e) => setFreightMode(e.target.value as '0' | '1' | '9')}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs"
+              >
+                <option value="9">9 - Sem Ocorrência de Transporte</option>
+                <option value="0">0 - Contratação por conta do Emitente</option>
+                <option value="1">1 - Contratação por conta do Destinatário</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Ambiente da Emissão</label>
+              <select
+                value={environment}
+                onChange={(e) => setEnvironment(e.target.value as 'producao' | 'homologacao')}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+              >
+                <option value="producao">Produção (DANFE Padrão Oficial)</option>
+                <option value="homologacao">Homologação (Testes)</option>
+              </select>
+            </div>
+          </div>
+
           {docType === 'NFE' && (
             <div>
               <label className="block font-semibold text-slate-700 mb-1.5">Selecione a Venda Paga</label>
@@ -423,7 +610,7 @@ export function FiscalModule({
                 <option value="">Escolha uma venda...</option>
                 {eligibleSales.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.number} · {s.clientName} — {formatBRL(s.total)}
+                    {s.number} · {s.clientName} ({s.items.length} item(ns)) — {formatBRL(s.total)}
                   </option>
                 ))}
               </select>
@@ -481,13 +668,28 @@ export function FiscalModule({
             </div>
           )}
 
-          <div className="flex justify-end">
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">
+              Informações Complementares / Dados Adicionais (opcional)
+            </label>
+            <input
+              value={additionalInfo}
+              onChange={(e) => setAdditionalInfo(e.target.value)}
+              placeholder="Ex: Garantia de 12 meses contra defeitos de fabricação · Pedido entregue no balcão."
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-[11px] text-slate-500">
+              XML assinado com Certificado A1 (.pfx) e DANFE gerada automaticamente para imprimir ou baixar PDF.
+            </span>
             <button
               type="submit"
               disabled={!canEmit || emitting}
               className="px-5 py-3 rounded-xl bg-gold-400 hover:bg-gold-300 text-navy-900 font-bold text-xs disabled:opacity-50"
             >
-              {emitting ? 'Gerando e Assinando XML...' : 'Gerar & Assinar Nota Fiscal (Homologação)'}
+              {emitting ? 'Gerando DANFE & Assinando XML...' : 'Emitir Nota Fiscal e Abrir DANFE'}
             </button>
           </div>
         </form>
@@ -540,8 +742,10 @@ export function FiscalModule({
                       <td className="py-3 px-3">
                         {inv.status === 'cancelada' ? (
                           <span className="text-red-700 font-semibold">Cancelada</span>
+                        ) : inv.status === 'autorizada_producao' || inv.environment === 'producao' ? (
+                          <span className="text-emerald-700 font-semibold">Autorizada</span>
                         ) : (
-                          <span className="text-emerald-700 font-semibold">Autorizada (Homol.)</span>
+                          <span className="text-amber-700 font-semibold">Autorizada (Homol.)</span>
                         )}
                       </td>
                       <td className="py-3 px-3 text-right font-mono font-bold text-navy-900 tabular-nums">

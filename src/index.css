@@ -68,6 +68,15 @@
     overflow: visible !important;
   }
 
+  .print-modal-shell {
+    position: static !important;
+    inset: auto !important;
+    overflow: visible !important;
+    background: transparent !important;
+    padding: 0 !important;
+    backdrop-filter: none !important;
+  }
+
   .thermal-80mm {
     max-width: 80mm !important;
     margin: 0 auto !important;

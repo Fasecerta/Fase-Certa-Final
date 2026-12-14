@@ -597,6 +597,8 @@ function WorkspaceApp() {
               invoices={fiscalInvoices}
               sales={sales}
               serviceOrders={serviceOrders}
+              clients={clients}
+              products={products}
               preselectedGeneralSales={preGeneralSales}
               preselectedOs={preOs}
               onClearPreselection={() => {

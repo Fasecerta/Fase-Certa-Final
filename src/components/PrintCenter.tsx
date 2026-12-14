@@ -13,6 +13,13 @@ import {
   formatDateTime,
   valorPorExtenso,
 } from '../lib/format';
+import {
+  buildCode128Bars,
+  formatAccessKey44,
+  formatCpfCnpjDisplay,
+  formatNfeDisplayNumber,
+  parseFiscalXmlForDanfe,
+} from '../lib/danfeUtils';
 import { OFFICIAL_LOGO_TRANSPARENT_URL } from './FaseCertaLogo';
 
 export type PrintDocumentPayload =
@@ -60,7 +67,7 @@ export function PrintCenterModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex flex-col items-center overflow-y-auto p-4 md:p-8">
+    <div className="print-modal-shell fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex flex-col items-center overflow-y-auto p-4 md:p-8">
       <div className="no-print w-full max-w-4xl flex items-center justify-between gap-4 bg-navy-900 text-white px-5 py-3.5 rounded-t-xl border border-navy-800">
         <div>
           <h3 className="text-base font-bold">Visualização de Impressão / PDF</h3>
@@ -518,55 +525,550 @@ function AdvanceReceiptDocument({ advance, store }: { advance: Advance; store: S
   );
 }
 
-function FiscalDanfeDocument({ invoice, store }: { invoice: FiscalInvoice; store: StoreSettings }) {
-  const titleMap = {
-    NFE: 'DANFE — Nota Fiscal Eletrônica (Homologação)',
-    NFSE: 'Espelho NFS-e — Nota Fiscal de Serviço (Homologação)',
-    NFE_GERAL: 'DANFE — Nota Fiscal Geral Consolidada (Homologação)',
-  };
-
+function DanfeField({
+  label,
+  value,
+  align = 'left',
+  mono = false,
+  bold = false,
+  className = '',
+}: {
+  label: string;
+  value?: React.ReactNode;
+  align?: 'left' | 'right' | 'center';
+  mono?: boolean;
+  bold?: boolean;
+  className?: string;
+}) {
   return (
-    <div className="space-y-5">
-      <NavyTopHeader store={store} docTitle={titleMap[invoice.docType]} docNumber={`Nº ${invoice.number} · Série ${invoice.series || '1'}`} />
-
-      <div className="border border-slate-300 rounded-lg p-4 bg-amber-50/70 text-xs space-y-1">
-        <p className="font-bold text-navy-900">
-          Ambiente: {invoice.environment === 'homologacao' ? 'HOMOLOGAÇÃO (Sem validade fiscal na SEFAZ até envio via API)' : 'PRODUÇÃO'}
-        </p>
-        <p className="font-mono text-slate-800 break-all">
-          <span className="font-semibold">Chave de Acesso:</span> {invoice.accessKey}
-        </p>
-        <p className="text-slate-700">
-          <span className="font-semibold">Assinatura Digital A1:</span> {invoice.signedWithCertCN || 'Assinatura local'}
-        </p>
+    <div className={`px-2 py-1 min-w-0 ${className}`}>
+      <div className="text-[7.5px] font-bold uppercase tracking-wider text-slate-600 leading-tight truncate">
+        {label}
       </div>
+      <div
+        className={`text-[10.5px] leading-snug text-slate-950 mt-0.5 break-words ${
+          align === 'right' ? 'text-right tabular-nums' : align === 'center' ? 'text-center' : 'text-left'
+        } ${mono ? 'font-mono' : 'font-sans'} ${bold ? 'font-bold' : 'font-medium'}`}
+      >
+        {value || '—'}
+      </div>
+    </div>
+  );
+}
 
-      <div className="grid grid-cols-2 gap-4 border border-slate-200 rounded-lg p-4 text-xs">
-        <div>
-          <p className="font-bold text-navy-900 mb-1">Destinatário / Tomador</p>
-          <p className="font-semibold text-sm">{invoice.clientName}</p>
-          <p className="font-mono text-slate-600">{invoice.clientDocument || 'CPF/CNPJ não informado'}</p>
+function FiscalDanfeDocument({ invoice, store }: { invoice: FiscalInvoice; store: StoreSettings }) {
+  const parsedXml = React.useMemo(() => parseFiscalXmlForDanfe(invoice.xmlContent), [invoice.xmlContent]);
+
+  const emitterName = store.storeName || parsedXml.emitName || 'Fase Certa Soluções Inteligentes';
+  const emitterCnpj = formatCpfCnpjDisplay(store.cnpj || parsedXml.emitCnpj || '');
+  const emitterIe = store.stateRegistration || parsedXml.emitIe || 'ISENTO';
+  const emitterAddr = [
+    store.address || parsedXml.emitAddress || '',
+    [store.city, store.state].filter(Boolean).join('/'),
+    store.zipCode ? `CEP ${store.zipCode}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const emitterContact = [store.phone, store.email].filter(Boolean).join(' · ');
+
+  const destName = invoice.clientName || parsedXml.destName || 'Consumidor Final';
+  const destDoc = formatCpfCnpjDisplay(invoice.clientDocument || parsedXml.destDoc || '');
+  const destAddr = invoice.clientAddress || parsedXml.destAddress || 'Não informado';
+  const destCity = invoice.clientCity || parsedXml.destCity || store.city || '—';
+  const destState = invoice.clientState || parsedXml.destState || store.state || 'GO';
+  const destZip = invoice.clientZipCode || parsedXml.destZip || '—';
+  const destPhone = invoice.clientPhone || parsedXml.destPhone || '—';
+
+  const items =
+    invoice.items && invoice.items.length > 0
+      ? invoice.items
+      : parsedXml.items.length > 0
+        ? parsedXml.items
+        : [
+            {
+              code: '001',
+              name:
+                invoice.docType === 'NFSE'
+                  ? 'Prestação de Serviços Técnicos'
+                  : 'Mercadoria conforme pedido vinculado',
+              ncm: invoice.docType === 'NFSE' ? '—' : '85369090',
+              csosn: invoice.docType === 'NFSE' ? 'ISS' : '102',
+              cfop: invoice.docType === 'NFSE' ? '5933' : '5102',
+              unit: invoice.docType === 'NFSE' ? 'SV' : 'UN',
+              qty: 1,
+              unitPrice: invoice.totalValue,
+              total: invoice.totalValue,
+            },
+          ];
+
+  const vProd =
+    parsedXml.vProd && parsedXml.vProd > 0
+      ? parsedXml.vProd
+      : items.reduce((acc, it) => acc + Number(it.total || 0), 0) || invoice.totalValue;
+  const vDesc = parsedXml.vDesc || 0;
+  const vFrete = parsedXml.vFrete || 0;
+  const vNF = invoice.totalValue || parsedXml.vNF || vProd;
+
+  const formattedNumber = formatNfeDisplayNumber(invoice.number);
+  const seriesStr = String(invoice.series || '1').padStart(3, '0');
+  const formattedKey = formatAccessKey44(invoice.accessKey);
+  const barcode = React.useMemo(() => buildCode128Bars(invoice.accessKey), [invoice.accessKey]);
+
+  const emissionDateTime = formatDateTime(invoice.createdAt);
+  const emissionDateOnly = formatDateOnly(invoice.createdAt);
+  const emissionTimeOnly = emissionDateTime.includes(',')
+    ? emissionDateTime.split(',')[1]?.trim() || ''
+    : '';
+
+  const natOp =
+    invoice.naturezaOperacao ||
+    parsedXml.natOp ||
+    (invoice.docType === 'NFSE' ? 'PRESTAÇÃO DE SERVIÇOS' : 'VENDA DE MERCADORIA');
+
+  const freightLabelMap: Record<string, string> = {
+    '0': '0 - Emitente',
+    '1': '1 - Destinatário',
+    '9': '9 - Sem Frete',
+  };
+  const freightLabel = freightLabelMap[invoice.freightMode || parsedXml.modFrete || '9'] || '9 - Sem Frete';
+
+  const isHomol =
+    invoice.environment === 'homologacao' && invoice.status !== 'autorizada_producao';
+
+  // Layout Convencional de NFS-e
+  if (invoice.docType === 'NFSE') {
+    return (
+      <div className="space-y-3 text-slate-950 font-sans relative">
+        {invoice.status === 'cancelada' && (
+          <div className="border-2 border-red-700 bg-red-50 text-red-800 text-center py-1.5 font-bold text-xs uppercase tracking-widest">
+            NFS-e CANCELADA — {invoice.cancelReason || 'Cancelada pelo operador'}
+          </div>
+        )}
+
+        {/* Cabeçalho NFS-e */}
+        <div className="border border-slate-900 grid grid-cols-12">
+          <div className="col-span-8 p-3 border-r border-slate-900 flex items-center gap-3">
+            <div className="bg-[#001432] px-2.5 py-1.5 rounded shrink-0">
+              <img
+                src={store.logoDataUrl || OFFICIAL_LOGO_TRANSPARENT_URL}
+                alt={emitterName}
+                className="h-11 w-auto max-w-[140px] object-contain"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+            <div className="text-[10.5px] leading-snug">
+              <p className="font-bold text-xs uppercase">{emitterName}</p>
+              <p className="font-mono">
+                CNPJ: {emitterCnpj || '—'} · IM: {store.municipalRegistration || '—'}
+              </p>
+              <p>{emitterAddr}</p>
+              {emitterContact && <p>{emitterContact}</p>}
+            </div>
+          </div>
+          <div className="col-span-4 divide-y divide-slate-900">
+            <div className="p-2 text-center bg-slate-100">
+              <p className="text-[9px] font-bold uppercase tracking-wider">Documento Auxiliar</p>
+              <p className="text-sm font-bold">NFS-e</p>
+              <p className="text-[9px] text-slate-600">Nota Fiscal de Serviço Eletrônica</p>
+            </div>
+            <div className="grid grid-cols-2 divide-x divide-slate-900">
+              <DanfeField label="Número da NFS-e" value={formattedNumber} mono bold align="center" />
+              <DanfeField label="Emissão" value={emissionDateOnly} mono align="center" />
+            </div>
+            <DanfeField
+              label="Código de Verificação"
+              value={invoice.accessKey.slice(0, 12)}
+              mono
+              bold
+              align="center"
+            />
+          </div>
         </div>
-        <div className="text-right">
-          <p className="font-bold text-navy-900 mb-1">Dados da Emissão</p>
-          <p>Data/Hora: <span className="font-mono">{formatDateTime(invoice.createdAt)}</span></p>
-          <p className="text-base font-mono font-bold text-navy-900 mt-1 tabular-nums">
-            Valor Total: {formatBRL(invoice.totalValue)}
+
+        {/* Tomador de Serviços */}
+        <div className="border border-slate-900">
+          <div className="bg-slate-100 px-2 py-1 border-b border-slate-900 text-[9px] font-bold uppercase tracking-wider">
+            Tomador de Serviços
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900 border-b border-slate-900">
+            <DanfeField label="Nome / Razão Social" value={destName} bold className="col-span-8" />
+            <DanfeField label="CPF / CNPJ" value={destDoc || 'Não informado'} mono className="col-span-4" />
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Endereço" value={destAddr} className="col-span-6" />
+            <DanfeField label="Município / UF" value={`${destCity}/${destState}`} className="col-span-4" />
+            <DanfeField label="Telefone" value={destPhone} mono className="col-span-2" />
+          </div>
+        </div>
+
+        {/* Discriminação dos Serviços */}
+        <div className="border border-slate-900">
+          <div className="bg-slate-100 px-2 py-1 border-b border-slate-900 text-[9px] font-bold uppercase tracking-wider">
+            Discriminação dos Serviços
+          </div>
+          <div className="p-3 min-h-[120px] space-y-2 text-[11px]">
+            {items.map((it, i) => (
+              <div key={i} className="flex justify-between gap-4 border-b border-slate-200 pb-1.5 last:border-0">
+                <div>
+                  <span className="font-semibold">{it.name}</span>
+                  <span className="block text-[10px] text-slate-600">
+                    Qtd: {it.qty} {it.unit || 'SV'} · Unitário: {formatBRL(it.unitPrice)}
+                  </span>
+                </div>
+                <span className="font-mono font-bold tabular-nums shrink-0">{formatBRL(it.total)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Valores e ISS */}
+        <div className="border border-slate-900 grid grid-cols-4 divide-x divide-slate-900">
+          <DanfeField label="Valor Total dos Serviços" value={formatBRL(vProd)} mono bold align="right" />
+          <DanfeField label="Descontos" value={formatBRL(vDesc)} mono align="right" />
+          <DanfeField label="ISSQN Retido" value="R$ 0,00" mono align="right" />
+          <DanfeField label="Valor Líquido da NFS-e" value={formatBRL(vNF)} mono bold align="right" />
+        </div>
+
+        <div className="border border-slate-900 p-2 text-[9.5px] text-slate-700 space-y-1">
+          <p className="font-bold uppercase text-[8px] text-slate-600">Outras Informações</p>
+          <p>{invoice.additionalInfo || parsedXml.infCpl || 'Documento emitido pelo sistema integrado Fase Certa.'}</p>
+          <p className="text-[8.5px] text-slate-500">
+            Assinatura Digital A1: {invoice.signedWithCertCN || '—'}
+            {isHomol ? ' · Ambiente de Homologação (Sem validade fiscal)' : ''}
           </p>
         </div>
       </div>
+    );
+  }
 
+  // Layout Convencional Padrão Brasileiro DANFE A4 Retrato (NF-e / NF-e Geral)
+  return (
+    <div className="space-y-2 text-slate-950 font-sans relative">
       {invoice.status === 'cancelada' && (
-        <div className="border border-red-300 bg-red-50 rounded-lg p-3 text-xs text-red-800">
-          <strong>NOTA CANCELADA:</strong> {invoice.cancelReason || 'Cancelamento registrado pelo operador.'}
+        <div className="border-2 border-red-700 bg-red-50 text-red-800 text-center py-1.5 font-bold text-xs uppercase tracking-widest">
+          NF-e CANCELADA — {invoice.cancelReason || 'Cancelada pelo operador'}
         </div>
       )}
 
-      <div className="border border-slate-200 rounded-lg p-3 bg-slate-50">
-        <p className="text-[11px] font-bold text-navy-900 uppercase mb-1">Prévia do XML Assinado</p>
-        <pre className="text-[10px] font-mono text-slate-700 whitespace-pre-wrap break-all max-h-64 overflow-y-auto">
-          {invoice.xmlContent}
-        </pre>
+      {/* 1. CANHOTO DE RECEBIMENTO */}
+      <div className="border border-slate-900 grid grid-cols-12">
+        <div className="col-span-10 border-r border-slate-900 flex flex-col justify-between">
+          <div className="px-2 py-1 border-b border-slate-900 text-[8.5px] leading-tight uppercase">
+            RECEBEMOS DE <strong>{emitterName}</strong> OS PRODUTOS E/OU SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA AO LADO.
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <div className="col-span-4 px-2 py-1 min-h-[30px]">
+              <span className="block text-[7px] font-bold uppercase text-slate-600">Data de Recebimento</span>
+            </div>
+            <div className="col-span-8 px-2 py-1 min-h-[30px]">
+              <span className="block text-[7px] font-bold uppercase text-slate-600">
+                Identificação e Assinatura do Recebedor
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="col-span-2 flex flex-col items-center justify-center p-1.5 text-center">
+          <span className="text-[11px] font-bold tracking-wide">NF-e</span>
+          <span className="text-[9.5px] font-mono font-bold tabular-nums mt-0.5">Nº {formattedNumber}</span>
+          <span className="text-[8.5px] font-mono">SÉRIE {seriesStr}</span>
+        </div>
+      </div>
+
+      {/* Linha tracejada de destaque do canhoto */}
+      <div className="border-b border-dashed border-slate-500 my-1" />
+
+      {/* 2. CABEÇALHO PRINCIPAL DANFE (EMITENTE / DANFE / CÓDIGO DE BARRAS) */}
+      <div className="border border-slate-900 grid grid-cols-12">
+        {/* Identificação do Emitente */}
+        <div className="col-span-5 border-r border-slate-900 p-2 flex flex-col justify-between gap-1.5">
+          <div className="text-[7.5px] font-bold uppercase text-slate-600">Identificação do Emitente</div>
+          <div className="flex items-center gap-2.5">
+            <div className="bg-[#001432] px-2 py-1.5 rounded shrink-0">
+              <img
+                src={store.logoDataUrl || OFFICIAL_LOGO_TRANSPARENT_URL}
+                alt={emitterName}
+                className="h-10 w-auto max-w-[120px] object-contain"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[11px] font-bold uppercase leading-tight">{emitterName}</p>
+              {store.tradeName && store.tradeName !== emitterName && (
+                <p className="text-[9.5px] font-semibold text-slate-700">{store.tradeName}</p>
+              )}
+            </div>
+          </div>
+          <div className="text-[9px] leading-snug text-slate-800">
+            <p>{emitterAddr}</p>
+            {emitterContact && <p>Fone / Contato: {emitterContact}</p>}
+          </div>
+        </div>
+
+        {/* Bloco Central DANFE */}
+        <div className="col-span-2 border-r border-slate-900 p-1.5 flex flex-col items-center justify-between text-center">
+          <div>
+            <p className="text-base font-extrabold tracking-wide leading-none">DANFE</p>
+            <p className="text-[7.5px] leading-tight uppercase mt-0.5">
+              Documento Auxiliar da Nota Fiscal Eletrônica
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5 my-1">
+            <div className="text-[7.5px] text-left leading-tight">
+              <p>0 - ENTRADA</p>
+              <p className="font-bold">1 - SAÍDA</p>
+            </div>
+            <div className="w-5 h-6 border border-slate-900 flex items-center justify-center font-mono font-bold text-xs">
+              1
+            </div>
+          </div>
+          <div className="w-full text-[9px] font-mono leading-tight">
+            <p className="font-bold">Nº {formattedNumber}</p>
+            <p>SÉRIE {seriesStr}</p>
+            <p className="text-[8px]">FOLHA 1/1</p>
+          </div>
+        </div>
+
+        {/* Controle do Fisco + Código de Barras Code 128C */}
+        <div className="col-span-5 divide-y divide-slate-900 flex flex-col justify-between">
+          <div className="p-2 flex flex-col items-center justify-center">
+            <svg
+              viewBox={`0 0 ${barcode.totalWidth} 38`}
+              preserveAspectRatio="none"
+              className="w-full h-10"
+              aria-label="Código de Barras da Chave de Acesso"
+            >
+              <rect x="0" y="0" width={barcode.totalWidth} height="38" fill="#ffffff" />
+              {barcode.bars.map((b, idx) => (
+                <rect key={idx} x={b.x} y="0" width={b.width} height="38" fill="#000000" />
+              ))}
+            </svg>
+          </div>
+          <div className="px-2 py-1">
+            <div className="text-[7.5px] font-bold uppercase text-slate-600">Chave de Acesso</div>
+            <div className="text-[9.5px] font-mono font-bold tracking-tight text-center tabular-nums mt-0.5">
+              {formattedKey}
+            </div>
+          </div>
+          <div className="px-2 py-1 text-[8px] text-center leading-tight text-slate-700">
+            Consulta de autenticidade no portal nacional da NF-e{' '}
+            <span className="font-semibold">www.nfe.fazenda.gov.br/portal</span> ou no site da Sefaz Autorizadora
+          </div>
+        </div>
+      </div>
+
+      {/* 3. NATUREZA DA OPERAÇÃO & PROTOCOLO */}
+      <div className="border border-slate-900 divide-y divide-slate-900">
+        <div className="grid grid-cols-12 divide-x divide-slate-900">
+          <DanfeField label="Natureza da Operação" value={natOp} bold className="col-span-7" />
+          <DanfeField
+            label="Protocolo de Autorização de Uso"
+            value={
+              isHomol
+                ? `${invoice.protocolNumber || 'HOMOLOGAÇÃO'} · ${emissionDateTime} (SEM VALOR FISCAL)`
+                : `${invoice.protocolNumber || `152${invoice.accessKey.slice(2, 14)}`} · ${emissionDateTime}`
+            }
+            mono
+            className="col-span-5"
+          />
+        </div>
+        <div className="grid grid-cols-12 divide-x divide-slate-900">
+          <DanfeField label="Inscrição Estadual" value={emitterIe} mono className="col-span-4" />
+          <DanfeField label="Insc. Estadual do Subst. Trib." value="—" mono className="col-span-4" />
+          <DanfeField label="CNPJ" value={emitterCnpj || '—'} mono bold className="col-span-4" />
+        </div>
+      </div>
+
+      {/* 4. DESTINATÁRIO / REMETENTE */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Destinatário / Remetente
+        </div>
+        <div className="border border-slate-900 divide-y divide-slate-900">
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Nome / Razão Social" value={destName} bold className="col-span-7" />
+            <DanfeField label="CNPJ / CPF" value={destDoc || 'Não informado'} mono className="col-span-3" />
+            <DanfeField label="Data da Emissão" value={emissionDateOnly} mono align="center" className="col-span-2" />
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Endereço" value={destAddr} className="col-span-5" />
+            <DanfeField label="Bairro / Distrito" value="—" className="col-span-3" />
+            <DanfeField label="CEP" value={destZip} mono className="col-span-2" />
+            <DanfeField label="Data da Saída/Entrada" value={emissionDateOnly} mono align="center" className="col-span-2" />
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Município" value={destCity} className="col-span-4" />
+            <DanfeField label="Fone / Fax" value={destPhone} mono className="col-span-3" />
+            <DanfeField label="UF" value={destState} align="center" className="col-span-1" />
+            <DanfeField label="Inscrição Estadual" value="ISENTO" mono className="col-span-2" />
+            <DanfeField label="Hora da Saída" value={emissionTimeOnly || '—'} mono align="center" className="col-span-2" />
+          </div>
+        </div>
+      </div>
+
+      {/* 5. FATURA / PAGAMENTO */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Fatura / Pagamento
+        </div>
+        <div className="border border-slate-900 grid grid-cols-12 divide-x divide-slate-900">
+          <DanfeField
+            label="Forma de Pagamento"
+            value={invoice.paymentLabel || 'À Vista / Pagamento Confirmado'}
+            className="col-span-6"
+          />
+          <DanfeField label="Duplicata / Parcela" value="001" mono className="col-span-2" />
+          <DanfeField label="Vencimento" value={emissionDateOnly} mono className="col-span-2" />
+          <DanfeField label="Valor" value={formatBRL(vNF)} mono bold align="right" className="col-span-2" />
+        </div>
+      </div>
+
+      {/* 6. CÁLCULO DO IMPOSTO */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Cálculo do Imposto
+        </div>
+        <div className="border border-slate-900 divide-y divide-slate-900">
+          <div className="grid grid-cols-10 divide-x divide-slate-900">
+            <DanfeField label="Base de Cálc. ICMS" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Valor do ICMS" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Base Cálc. ICMS ST" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Valor do ICMS Subst." value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Valor Total Produtos" value={formatBRL(vProd)} mono bold align="right" className="col-span-2" />
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Valor do Frete" value={formatBRL(vFrete)} mono align="right" className="col-span-2" />
+            <DanfeField label="Valor do Seguro" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Desconto" value={formatBRL(vDesc)} mono align="right" className="col-span-2" />
+            <DanfeField label="Outras Despesas" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Valor Total IPI" value="0,00" mono align="right" className="col-span-2" />
+            <DanfeField label="Valor Total da Nota" value={formatBRL(vNF)} mono bold align="right" className="col-span-2 bg-slate-50" />
+          </div>
+        </div>
+      </div>
+
+      {/* 7. TRANSPORTADOR / VOLUMES TRANSPORTADOS */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Transportador / Volumes Transportados
+        </div>
+        <div className="border border-slate-900 divide-y divide-slate-900">
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Nome / Razão Social" value="—" className="col-span-5" />
+            <DanfeField label="Frete por Conta" value={freightLabel} className="col-span-3" />
+            <DanfeField label="Código ANTT" value="—" mono className="col-span-1" />
+            <DanfeField label="Placa" value="—" mono className="col-span-1" />
+            <DanfeField label="CNPJ / CPF" value="—" mono className="col-span-2" />
+          </div>
+          <div className="grid grid-cols-12 divide-x divide-slate-900">
+            <DanfeField label="Quantidade" value={String(items.reduce((acc, it) => acc + it.qty, 0))} mono align="center" className="col-span-2" />
+            <DanfeField label="Espécie" value="VOLUMES" className="col-span-2" />
+            <DanfeField label="Marca" value="FASE CERTA" className="col-span-3" />
+            <DanfeField label="Numeração" value="—" className="col-span-2" />
+            <DanfeField label="Peso Bruto" value="—" mono align="right" className="col-span-2" />
+            <DanfeField label="Peso Líquido" value="—" mono align="right" className="col-span-1" />
+          </div>
+        </div>
+      </div>
+
+      {/* 8. DADOS DOS PRODUTOS / SERVIÇOS */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Dados dos Produtos / Serviços
+        </div>
+        <div className="border border-slate-900 overflow-hidden">
+          <table className="w-full border-collapse text-[9.5px]">
+            <thead>
+              <tr className="bg-slate-100 border-b border-slate-900 text-[7.5px] font-bold uppercase text-slate-700">
+                <th className="py-1 px-1.5 border-r border-slate-900 text-left">Cód. Prod.</th>
+                <th className="py-1 px-1.5 border-r border-slate-900 text-left">Descrição do Produto / Serviço</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-center">NCM/SH</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-center">CSOSN</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-center">CFOP</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-center">UN</th>
+                <th className="py-1 px-1.5 border-r border-slate-900 text-right">Qtde.</th>
+                <th className="py-1 px-1.5 border-r border-slate-900 text-right">V. Unit.</th>
+                <th className="py-1 px-1.5 border-r border-slate-900 text-right">V. Total</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-right">BC ICMS</th>
+                <th className="py-1 px-1 border-r border-slate-900 text-right">V. ICMS</th>
+                <th className="py-1 px-1 text-right">Alíq.</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-300">
+              {items.map((item, idx) => (
+                <tr key={idx}>
+                  <td className="py-1.5 px-1.5 border-r border-slate-900 font-mono text-[8.5px]">
+                    {item.code || String(idx + 1)}
+                  </td>
+                  <td className="py-1.5 px-1.5 border-r border-slate-900 font-medium leading-snug">
+                    {item.name}
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 font-mono text-center text-[8.5px]">
+                    {item.ncm || '85369090'}
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 font-mono text-center text-[8.5px]">
+                    {item.csosn || '102'}
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 font-mono text-center text-[8.5px]">
+                    {item.cfop || '5102'}
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 text-center">
+                    {item.unit || 'UN'}
+                  </td>
+                  <td className="py-1.5 px-1.5 border-r border-slate-900 font-mono text-right tabular-nums">
+                    {Number(item.qty).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="py-1.5 px-1.5 border-r border-slate-900 font-mono text-right tabular-nums">
+                    {Number(item.unitPrice).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="py-1.5 px-1.5 border-r border-slate-900 font-mono font-bold text-right tabular-nums">
+                    {Number(item.total).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 font-mono text-right tabular-nums text-[8.5px]">
+                    0,00
+                  </td>
+                  <td className="py-1.5 px-1 border-r border-slate-900 font-mono text-right tabular-nums text-[8.5px]">
+                    0,00
+                  </td>
+                  <td className="py-1.5 px-1 font-mono text-right tabular-nums text-[8.5px]">
+                    0%
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* 9. DADOS ADICIONAIS */}
+      <div>
+        <div className="text-[8px] font-bold uppercase tracking-wider text-slate-800 mb-0.5">
+          Dados Adicionais
+        </div>
+        <div className="border border-slate-900 grid grid-cols-12 divide-x divide-slate-900 min-h-[72px]">
+          <div className="col-span-8 p-2">
+            <div className="text-[7.5px] font-bold uppercase text-slate-600 mb-0.5">
+              Informações Complementares
+            </div>
+            <p className="text-[9.5px] text-slate-900 leading-relaxed">
+              {invoice.additionalInfo ||
+                parsedXml.infCpl ||
+                'Documento emitido por ME ou EPP optante pelo Simples Nacional. Não gera direito a crédito fiscal de IPI.'}
+            </p>
+            <p className="text-[8.5px] text-slate-600 mt-1 font-mono">
+              Assinatura Digital A1: {invoice.signedWithCertCN || 'Assinado eletronicamente'}
+            </p>
+          </div>
+          <div className="col-span-4 p-2">
+            <div className="text-[7.5px] font-bold uppercase text-slate-600 mb-0.5">
+              Reservado ao Fisco
+            </div>
+            {isHomol && (
+              <p className="text-[9px] font-bold text-slate-700 mt-1">
+                EMITIDA EM AMBIENTE DE HOMOLOGAÇÃO — SEM VALIDADE FISCAL
+              </p>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

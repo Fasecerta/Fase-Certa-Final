@@ -150,6 +150,9 @@ export interface StoreSettings {
   storeName: string;
   tradeName?: string;
   cnpj?: string;
+  stateRegistration?: string;
+  municipalRegistration?: string;
+  taxRegime?: 'simples_nacional' | 'regime_normal';
   phone?: string;
   email?: string;
   address?: string;
@@ -426,6 +429,18 @@ export interface CashSession {
   updatedAt?: unknown;
 }
 
+export interface FiscalInvoiceItem {
+  code?: string;
+  name: string;
+  ncm?: string;
+  csosn?: string;
+  cfop?: string;
+  unit?: string;
+  qty: number;
+  unitPrice: number;
+  total: number;
+}
+
 export interface FiscalInvoice {
   id: string;
   docType: 'NFE' | 'NFSE' | 'NFE_GERAL';
@@ -433,13 +448,24 @@ export interface FiscalInvoice {
   series?: string;
   accessKey: string;
   environment: 'homologacao' | 'producao';
+  naturezaOperacao?: string;
+  protocolNumber?: string;
   clientId?: string;
   clientName: string;
   clientDocument?: string;
+  clientAddress?: string;
+  clientCity?: string;
+  clientState?: string;
+  clientZipCode?: string;
+  clientPhone?: string;
+  paymentLabel?: string;
+  freightMode?: '0' | '1' | '9';
+  additionalInfo?: string;
+  items?: FiscalInvoiceItem[];
   relatedSaleIds?: string[];
   relatedOsId?: string;
   totalValue: number;
-  status: 'autorizada_homologacao' | 'cancelada';
+  status: 'autorizada_homologacao' | 'autorizada_producao' | 'cancelada';
   signedWithCertCN?: string;
   xmlContent: string;
   cancelReason?: string;

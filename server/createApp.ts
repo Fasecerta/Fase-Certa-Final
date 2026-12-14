@@ -304,12 +304,37 @@ function buildNfeXml(payload: {
   number: string;
   series: string;
   accessKey: string;
-  store: { name?: string; cnpj?: string; address?: string; city?: string; state?: string };
-  client: { name: string; document?: string; address?: string };
+  environment?: 'homologacao' | 'producao';
+  naturezaOperacao?: string;
+  freightMode?: '0' | '1' | '9';
+  paymentLabel?: string;
+  store: {
+    name?: string;
+    cnpj?: string;
+    ie?: string;
+    im?: string;
+    taxRegime?: string;
+    address?: string;
+    city?: string;
+    state?: string;
+    zipCode?: string;
+    phone?: string;
+  };
+  client: {
+    name: string;
+    document?: string;
+    address?: string;
+    city?: string;
+    state?: string;
+    zipCode?: string;
+    phone?: string;
+  };
   items: Array<{
     code?: string;
     name: string;
     ncm?: string;
+    csosn?: string;
+    cfop?: string;
     unit?: string;
     qty: number;
     unitPrice: number;
@@ -326,27 +351,37 @@ function buildNfeXml(payload: {
       .replace(/"/g, '&quot;');
 
   const nowIso = new Date().toISOString();
+  const isProd = payload.environment === 'producao';
+  const tpAmb = isProd ? '1' : '2';
+  const storeCnpj = (payload.store.cnpj || '').replace(/\D/g, '');
+  const clientDoc = (payload.client.document || '').replace(/\D/g, '');
+  const numericNf = (payload.number || '').replace(/\D/g, '') || '1';
+
   if (payload.docType === 'NFSE') {
     const serviceDesc = payload.items.map((i) => `${i.qty}x ${i.name}`).join('; ');
     return `<?xml version="1.0" encoding="UTF-8"?>
 <CompNfse xmlns="http://www.abrasf.org.br/nfse.xsd">
   <Nfse>
-    <InfNfse Id="NFSe${esc(payload.number)}">
-      <Numero>${esc(payload.number)}</Numero>
+    <InfNfse Id="NFSe${esc(numericNf)}">
+      <Numero>${esc(numericNf)}</Numero>
       <CodigoVerificacao>${esc(payload.accessKey.slice(0, 9))}</CodigoVerificacao>
       <DataEmissao>${nowIso}</DataEmissao>
-      <Ambiente>HOMOLOGACAO</Ambiente>
+      <Ambiente>${isProd ? 'PRODUCAO' : 'HOMOLOGACAO'}</Ambiente>
       <PrestadorServico>
         <RazaoSocial>${esc(payload.store.name || 'Loja')}</RazaoSocial>
-        <Cnpj>${esc((payload.store.cnpj || '').replace(/\D/g, ''))}</Cnpj>
+        <Cnpj>${esc(storeCnpj)}</Cnpj>
+        <InscricaoMunicipal>${esc(payload.store.im || '')}</InscricaoMunicipal>
+        <Endereco>${esc(payload.store.address || '')} - ${esc(payload.store.city || '')}/${esc(payload.store.state || 'GO')}</Endereco>
       </PrestadorServico>
       <TomadorServico>
         <RazaoSocial>${esc(payload.client.name)}</RazaoSocial>
-        <CpfCnpj>${esc((payload.client.document || '').replace(/\D/g, ''))}</CpfCnpj>
+        <CpfCnpj>${esc(clientDoc)}</CpfCnpj>
+        <Endereco>${esc(payload.client.address || '')}</Endereco>
       </TomadorServico>
       <Servico>
         <Valores>
           <ValorServicos>${payload.totalValue.toFixed(2)}</ValorServicos>
+          <ValorLiquidoNfse>${payload.totalValue.toFixed(2)}</ValorLiquidoNfse>
         </Valores>
         <Discriminacao>${esc(serviceDesc)}${payload.notes ? ' | ' + esc(payload.notes) : ''}</Discriminacao>
       </Servico>
@@ -355,47 +390,129 @@ function buildNfeXml(payload: {
 </CompNfse>`;
   }
 
+  const natOp =
+    payload.naturezaOperacao ||
+    (payload.docType === 'NFE_GERAL' ? 'VENDA CONSOLIDADA DE MERCADORIA' : 'VENDA DE MERCADORIA');
+  const crt = payload.store.taxRegime === 'regime_normal' ? '3' : '1';
+  const emitIe = (payload.store.ie || 'ISENTO').trim();
+  const cUF = payload.accessKey.slice(0, 2) || '52';
+  const serieNum = (payload.series || '1').replace(/\D/g, '') || '1';
+  const sumProducts = payload.items.reduce((acc, it) => acc + Number(it.total || 0), 0);
+  const vProdTot = sumProducts > 0 ? sumProducts : payload.totalValue;
+
   const detBlocks = payload.items
     .map(
       (item, idx) => `    <det nItem="${idx + 1}">
       <prod>
         <cProd>${esc(item.code || String(idx + 1))}</cProd>
+        <cEAN>SEM GTIN</cEAN>
         <xProd>${esc(item.name)}</xProd>
-        <NCM>${esc(item.ncm || '85369090')}</NCM>
-        <CFOP>5102</CFOP>
+        <NCM>${esc((item.ncm || '85369090').replace(/\D/g, '').padStart(8, '0').slice(0, 8))}</NCM>
+        <CFOP>${esc(item.cfop || '5102')}</CFOP>
         <uCom>${esc(item.unit || 'UN')}</uCom>
         <qCom>${item.qty.toFixed(4)}</qCom>
         <vUnCom>${item.unitPrice.toFixed(4)}</vUnCom>
         <vProd>${item.total.toFixed(2)}</vProd>
+        <cEANTrib>SEM GTIN</cEANTrib>
+        <uTrib>${esc(item.unit || 'UN')}</uTrib>
+        <qTrib>${item.qty.toFixed(4)}</qTrib>
+        <vUnTrib>${item.unitPrice.toFixed(4)}</vUnTrib>
+        <indTot>1</indTot>
       </prod>
+      <imposto>
+        <ICMS>
+          <ICMSSN102>
+            <orig>0</orig>
+            <CSOSN>${esc(item.csosn || '102')}</CSOSN>
+          </ICMSSN102>
+        </ICMS>
+      </imposto>
     </det>`
     )
     .join('\n');
+
+  const destDocTag =
+    clientDoc.length === 11
+      ? `<CPF>${esc(clientDoc)}</CPF>`
+      : clientDoc.length === 14
+        ? `<CNPJ>${esc(clientDoc)}</CNPJ>`
+        : `<CNPJ_CPF>${esc(clientDoc)}</CNPJ_CPF>`;
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <NFe xmlns="http://www.portalfiscal.inf.br/nfe">
   <infNFe Id="NFe${esc(payload.accessKey)}" versao="4.00">
     <ide>
-      <tpAmb>2</tpAmb>
-      <nNF>${esc(payload.number)}</nNF>
-      <serie>${esc(payload.series || '1')}</serie>
+      <cUF>${esc(cUF)}</cUF>
+      <natOp>${esc(natOp)}</natOp>
+      <mod>55</mod>
+      <serie>${esc(serieNum)}</serie>
+      <nNF>${esc(numericNf)}</nNF>
       <dhEmi>${nowIso}</dhEmi>
-      <natOp>${payload.docType === 'NFE_GERAL' ? 'VENDA CONSOLIDADA DE MERCADORIA' : 'VENDA DE MERCADORIA'}</natOp>
+      <tpNF>1</tpNF>
+      <idDest>1</idDest>
+      <tpImp>1</tpImp>
+      <tpEmis>1</tpEmis>
+      <tpAmb>${tpAmb}</tpAmb>
+      <finNFe>1</finNFe>
+      <indFinal>1</indFinal>
+      <indPres>1</indPres>
     </ide>
     <emit>
-      <CNPJ>${esc((payload.store.cnpj || '').replace(/\D/g, ''))}</CNPJ>
+      <CNPJ>${esc(storeCnpj)}</CNPJ>
       <xNome>${esc(payload.store.name || 'Loja')}</xNome>
+      <enderEmit>
+        <xLgr>${esc(payload.store.address || '')}</xLgr>
+        <xMun>${esc(payload.store.city || '')}</xMun>
+        <UF>${esc(payload.store.state || 'GO')}</UF>
+        <CEP>${esc((payload.store.zipCode || '').replace(/\D/g, ''))}</CEP>
+        <fone>${esc((payload.store.phone || '').replace(/\D/g, ''))}</fone>
+      </enderEmit>
+      <IE>${esc(emitIe)}</IE>
+      <CRT>${crt}</CRT>
     </emit>
     <dest>
-      <CNPJ_CPF>${esc((payload.client.document || '').replace(/\D/g, ''))}</CNPJ_CPF>
+      ${destDocTag}
       <xNome>${esc(payload.client.name)}</xNome>
+      <enderDest>
+        <xLgr>${esc(payload.client.address || 'Não informado')}</xLgr>
+        <xMun>${esc(payload.client.city || payload.store.city || '')}</xMun>
+        <UF>${esc(payload.client.state || payload.store.state || 'GO')}</UF>
+        <CEP>${esc((payload.client.zipCode || '').replace(/\D/g, ''))}</CEP>
+        <fone>${esc((payload.client.phone || '').replace(/\D/g, ''))}</fone>
+      </enderDest>
+      <indIEDest>9</indIEDest>
     </dest>
 ${detBlocks}
     <total>
       <ICMSTot>
+        <vBC>0.00</vBC>
+        <vICMS>0.00</vICMS>
+        <vBCST>0.00</vBCST>
+        <vST>0.00</vST>
+        <vProd>${vProdTot.toFixed(2)}</vProd>
+        <vFrete>0.00</vFrete>
+        <vSeg>0.00</vSeg>
+        <vDesc>0.00</vDesc>
+        <vII>0.00</vII>
+        <vIPI>0.00</vIPI>
+        <vPIS>0.00</vPIS>
+        <vCOFINS>0.00</vCOFINS>
+        <vOutro>0.00</vOutro>
         <vNF>${payload.totalValue.toFixed(2)}</vNF>
       </ICMSTot>
     </total>
+    <transp>
+      <modFrete>${esc(payload.freightMode || '9')}</modFrete>
+    </transp>
+    <pag>
+      <detPag>
+        <tPag>99</tPag>
+        <vPag>${payload.totalValue.toFixed(2)}</vPag>
+      </detPag>
+    </pag>
+    <infAdic>
+      <infCpl>${esc(payload.notes || 'Documento emitido conforme legislação vigente.')}</infCpl>
+    </infAdic>
   </infNFe>
 </NFe>`;
 }
@@ -1898,12 +2015,37 @@ export async function createExpressApp(): Promise<ExpressAppBundle> {
         number: string;
         series: string;
         accessKey: string;
-        store: { name?: string; cnpj?: string; address?: string; city?: string; state?: string };
-        client: { name: string; document?: string; address?: string };
+        environment?: 'homologacao' | 'producao';
+        naturezaOperacao?: string;
+        freightMode?: '0' | '1' | '9';
+        paymentLabel?: string;
+        store: {
+          name?: string;
+          cnpj?: string;
+          ie?: string;
+          im?: string;
+          taxRegime?: string;
+          address?: string;
+          city?: string;
+          state?: string;
+          zipCode?: string;
+          phone?: string;
+        };
+        client: {
+          name: string;
+          document?: string;
+          address?: string;
+          city?: string;
+          state?: string;
+          zipCode?: string;
+          phone?: string;
+        };
         items: Array<{
           code?: string;
           name: string;
           ncm?: string;
+          csosn?: string;
+          cfop?: string;
           unit?: string;
           qty: number;
           unitPrice: number;
@@ -1927,7 +2069,7 @@ export async function createExpressApp(): Promise<ExpressAppBundle> {
       const digest = crypto.createHash('sha256').update(rawXml, 'utf8').digest('base64');
       let signatureBase64 = '';
       let x509Cert = '';
-      let signedWithCertCN = body.certSubjectCN || 'Homologação Local';
+      let signedWithCertCN = body.certSubjectCN || (body.environment === 'producao' ? 'Assinatura A1' : 'Homologação Local');
 
       if (body.pfxBase64 && body.password) {
         const parsed = parsePfxBuffer(body.pfxBase64, body.password);
@@ -1941,16 +2083,17 @@ export async function createExpressApp(): Promise<ExpressAppBundle> {
       } else {
         signatureBase64 = crypto
           .createHash('sha256')
-          .update(`${body.accessKey}:${digest}:HOMOLOGACAO`)
+          .update(`${body.accessKey}:${digest}:${body.environment === 'producao' ? 'PRODUCAO' : 'HOMOLOGACAO'}`)
           .digest('base64');
       }
 
+      const nfNumber = (body.number || '').replace(/\D/g, '') || '1';
       const signatureBlock = `
   <Signature xmlns="http://www.w3.org/2000/09/xmldsig#">
     <SignedInfo>
       <CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>
       <SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>
-      <Reference URI="#${body.docType === 'NFSE' ? 'NFSe' + body.number : 'NFe' + body.accessKey}">
+      <Reference URI="#${body.docType === 'NFSE' ? 'NFSe' + nfNumber : 'NFe' + body.accessKey}">
         <DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
         <DigestValue>${digest}</DigestValue>
       </Reference>

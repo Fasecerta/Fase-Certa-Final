@@ -175,6 +175,9 @@ export function SettingsModule({
     storeName: storeSettings.storeName,
     tradeName: storeSettings.tradeName || '',
     cnpj: storeSettings.cnpj || '',
+    stateRegistration: storeSettings.stateRegistration || '',
+    municipalRegistration: storeSettings.municipalRegistration || '',
+    taxRegime: storeSettings.taxRegime || 'simples_nacional',
     phone: storeSettings.phone || '',
     email: storeSettings.email || '',
     address: storeSettings.address || '',
@@ -270,6 +273,9 @@ export function SettingsModule({
       storeName: storeSettings.storeName,
       tradeName: storeSettings.tradeName || '',
       cnpj: storeSettings.cnpj || '',
+      stateRegistration: storeSettings.stateRegistration || '',
+      municipalRegistration: storeSettings.municipalRegistration || '',
+      taxRegime: storeSettings.taxRegime || 'simples_nacional',
       phone: storeSettings.phone || '',
       email: storeSettings.email || '',
       address: storeSettings.address || '',
@@ -353,6 +359,9 @@ export function SettingsModule({
           storeName: form.storeName.trim(),
           tradeName: form.tradeName.trim(),
           cnpj: form.cnpj.trim(),
+          stateRegistration: form.stateRegistration.trim(),
+          municipalRegistration: form.municipalRegistration.trim(),
+          taxRegime: form.taxRegime,
           phone: form.phone.trim(),
           email: form.email.trim(),
           address: form.address.trim(),
@@ -797,6 +806,44 @@ export function SettingsModule({
               placeholder="00.000.000/0001-00"
               className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono"
             />
+          </div>
+
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Inscrição Estadual (IE — DANFE)</label>
+            <input
+              disabled={!canEdit}
+              value={form.stateRegistration}
+              onChange={(e) => setForm({ ...form, stateRegistration: e.target.value })}
+              placeholder="Ex: 10.123.456-7 ou ISENTO"
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Inscrição Municipal (IM — NFS-e)</label>
+            <input
+              disabled={!canEdit}
+              value={form.municipalRegistration}
+              onChange={(e) => setForm({ ...form, municipalRegistration: e.target.value })}
+              placeholder="Opcional"
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label className="block font-semibold text-slate-700 mb-1">Regime Tributário</label>
+            <select
+              disabled={!canEdit}
+              value={form.taxRegime}
+              onChange={(e) =>
+                setForm({
+                  ...form,
+                  taxRegime: e.target.value === 'regime_normal' ? 'regime_normal' : 'simples_nacional',
+                })
+              }
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+            >
+              <option value="simples_nacional">Simples Nacional (CSOSN 102)</option>
+              <option value="regime_normal">Regime Normal (Lucro Presumido/Real)</option>
+            </select>
           </div>
 
           <div>
