@@ -1,0 +1,11 @@
+{
+  "name": "Remix VoltStore ERP",
+  "description": "Sistema em nuvem para gestão de loja de vendas e serviços elétricos e de automação, estoque com XML e endereçamento, ponto eletrônico mobile, comissões, financeiro e emissão fiscal A1 Soluti.",
+  "requestFramePermissions": [
+    "camera",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

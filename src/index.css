@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-navy-950: #05070B;
+  --color-navy-900: #091322;
+  --color-navy-800: #0E223D;
+  --color-navy-700: #0B5EA8;
+  --color-navy-600: #1D7FD6;
+  --color-gold-500: #E0A800;
+  --color-gold-400: #F5B800;
+  --color-gold-300: #FFD000;
+
+  --color-fase-black: #000000;
+  --color-fase-card: #0C0E13;
+  --color-fase-elevated: #141821;
+  --color-fase-border: #1E232E;
+  --color-fase-blue: #0B5EA8;
+  --color-fase-blue-bright: #1D7FD6;
+  --color-fase-yellow: #F5B800;
+  --color-fase-yellow-hover: #FFD000;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@media print {
+  @page {
+    margin: 10mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only-container {
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    overflow: visible !important;
+  }
+
+  .thermal-80mm {
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    font-size: 11px !important;
+  }
+}
