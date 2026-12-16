@@ -922,6 +922,7 @@ export async function createExpressApp(): Promise<ExpressAppBundle> {
   app.use((req, res, next) => {
     if (
       req.path === '/api/erp/backup/import' ||
+      req.path === '/api/fiscal/parse-invoice-media' ||
       (req.path.startsWith('/api/webhooks/') && !req.path.startsWith('/api/webhooks/payments/'))
     ) {
       next();
@@ -2185,6 +2186,308 @@ export async function createExpressApp(): Promise<ExpressAppBundle> {
       res.status(400).json({ error: 'Não foi possível interpretar o arquivo XML enviado.' });
     }
   });
+
+  app.post(
+    '/api/fiscal/parse-invoice-media',
+    requireAuth,
+    express.json({ limit: '15mb' }),
+    async (req: AuthRequest, res) => {
+      const actor = req.user;
+      if (
+        !actor ||
+        (!actor.isMaster &&
+          actor.role !== 'admin' &&
+          !actorHasPerm(actor, 'canManageStock') &&
+          !actorHasPerm(actor, 'canEmitFiscal') &&
+          !actorHasPerm(actor, 'canAccessFinancial'))
+      ) {
+        res.status(403).json({
+          error: 'Sem permissão para importar notas fiscais por foto ou PDF.',
+        });
+        return;
+      }
+
+      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+      if (!apiKey) {
+        res.status(503).json({
+          error:
+            'A leitura inteligente por foto/PDF exige a chave GEMINI_API_KEY configurada em Settings > Secrets.',
+        });
+        return;
+      }
+
+      try {
+        const { fileDataUrl, mimeType, fileName } = req.body as {
+          fileDataUrl?: string;
+          mimeType?: string;
+          fileName?: string;
+        };
+
+        if (!fileDataUrl || typeof fileDataUrl !== 'string') {
+          res.status(400).json({ error: 'Envie uma foto ou arquivo PDF válido da nota fiscal.' });
+          return;
+        }
+
+        const dataUrlMatch = fileDataUrl.match(/^data:([^;]+);base64,(.+)$/s);
+        const rawMime = (dataUrlMatch?.[1] || mimeType || '').toLowerCase().trim();
+        const base64Data = (dataUrlMatch?.[2] || fileDataUrl).replace(/\s+/g, '');
+
+        if (!base64Data || base64Data.length > 13_500_000) {
+          res.status(400).json({
+            error: 'Arquivo muito grande. Envie uma foto ou PDF com até 9 MB.',
+          });
+          return;
+        }
+
+        const allowedImageMimes = new Set([
+          'image/jpeg',
+          'image/jpg',
+          'image/png',
+          'image/webp',
+          'image/heic',
+          'image/heif',
+        ]);
+        const isPdf = rawMime === 'application/pdf';
+        const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+
+        if (!isPdf && !allowedImageMimes.has(normalizedMime)) {
+          res.status(400).json({
+            error: 'Formato não suportado. Utilize foto (JPG, PNG, WebP) ou arquivo PDF.',
+          });
+          return;
+        }
+
+        const ai = getGeminiClient(apiKey);
+        const mediaBlock = isPdf
+          ? ({
+              type: 'document' as const,
+              mime_type: 'application/pdf',
+              data: base64Data,
+            })
+          : ({
+              type: 'image' as const,
+              mime_type: normalizedMime,
+              data: base64Data,
+            });
+
+        const promptText = `Analise este documento fiscal brasileiro (DANFE, NF-e, NFC-e, cupom fiscal ou nota de fornecedor${
+          fileName ? ` - arquivo "${fileName.slice(0, 80)}"` : ''
+        }) e extraia os dados estruturados exatamente como aparecem no documento.
+Regras importantes:
+1. Converta valores numéricos brasileiros (vírgula decimal) para números decimais padrão.
+2. Para cada produto/serviço listado na nota, extraia código do item (cProd/código), código de barras EAN/GTIN (se houver), descrição completa, NCM (8 dígitos se houver), unidade comercial (UN, PC, M, CX, KG, etc.), quantidade, valor unitário e valor total do item.
+3. Extraia os dados do EMITENTE / FORNECEDOR (razão social, nome fantasia, CNPJ apenas dígitos ou formatado, telefone e endereço resumido). Não confunda o emitente com o destinatário.
+4. Extraia o número da nota (nNF), a chave de acesso de 44 dígitos (se visível, somente números), a data de emissão (YYYY-MM-DD se identificável) e o valor total da nota.
+5. Se algum campo não estiver visível ou legível, retorne string vazia "" ou 0, sem inventar itens inexistentes.`;
+
+        const extractionSchema = {
+          type: 'object',
+          properties: {
+            readable: {
+              type: 'boolean',
+              description: 'true se o documento contém dados legíveis de nota fiscal ou recibo de compra',
+            },
+            unreadableReason: {
+              type: 'string',
+              description: 'Motivo caso readable seja false',
+            },
+            nfeNumber: { type: 'string' },
+            nfeKey: { type: 'string' },
+            issueDate: { type: 'string' },
+            totalValue: { type: 'number' },
+            supplier: {
+              type: 'object',
+              properties: {
+                cnpj: { type: 'string' },
+                name: { type: 'string' },
+                tradeName: { type: 'string' },
+                phone: { type: 'string' },
+                address: { type: 'string' },
+              },
+              required: ['cnpj', 'name', 'tradeName', 'phone', 'address'],
+            },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  code: { type: 'string' },
+                  ean: { type: 'string' },
+                  name: { type: 'string' },
+                  ncm: { type: 'string' },
+                  unit: { type: 'string' },
+                  qty: { type: 'number' },
+                  unitCost: { type: 'number' },
+                  totalCost: { type: 'number' },
+                },
+                required: ['code', 'ean', 'name', 'ncm', 'unit', 'qty', 'unitCost', 'totalCost'],
+              },
+            },
+          },
+          required: ['readable', 'nfeNumber', 'nfeKey', 'issueDate', 'totalValue', 'supplier', 'items'],
+        };
+
+        const callInteraction = () =>
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            input: [mediaBlock, { type: 'text', text: promptText }],
+            system_instruction:
+              'Você é um especialista contábil e fiscal brasileiro em leitura de DANFE, NF-e, NFC-e e notas de fornecedores. Extraia dados com precisão numérica e ortográfica sem inventar registros.',
+            generation_config: { thinking_level: 'low' },
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: extractionSchema,
+            },
+          });
+
+        let interaction;
+        const retryDelays = [700, 1500];
+        for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+          try {
+            interaction = await callInteraction();
+            break;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTransient =
+              msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('fetch failed');
+            if (!isTransient || attempt === retryDelays.length) throw err;
+            await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+          }
+        }
+
+        const rawOutput = (interaction?.output_text || '').trim();
+        if (!rawOutput) {
+          res.status(502).json({
+            error: 'Não foi possível extrair os dados desta imagem/PDF. Tente uma imagem mais nítida.',
+          });
+          return;
+        }
+
+        const parsed = JSON.parse(rawOutput) as {
+          readable?: boolean;
+          unreadableReason?: string;
+          nfeNumber?: string;
+          nfeKey?: string;
+          issueDate?: string;
+          totalValue?: number;
+          supplier?: {
+            cnpj?: string;
+            name?: string;
+            tradeName?: string;
+            phone?: string;
+            address?: string;
+          };
+          items?: Array<{
+            code?: string;
+            ean?: string;
+            name?: string;
+            ncm?: string;
+            unit?: string;
+            qty?: number;
+            unitCost?: number;
+            totalCost?: number;
+          }>;
+        };
+
+        if (parsed.readable === false && (!parsed.items || parsed.items.length === 0)) {
+          res.status(400).json({
+            error:
+              parsed.unreadableReason ||
+              'A foto ou PDF enviado não está legível como nota fiscal. Tente aproximar e enquadrar melhor.',
+          });
+          return;
+        }
+
+        const normalizedItems = (Array.isArray(parsed.items) ? parsed.items : [])
+          .filter((it) => String(it?.name || '').trim().length > 0)
+          .map((it, idx) => {
+            const qty = Math.max(0.01, Number(it.qty) || 1);
+            const rawUnit = Math.max(0, Number(it.unitCost) || 0);
+            const rawTotal = Math.max(0, Number(it.totalCost) || 0);
+            const unitCost = rawUnit > 0 ? rawUnit : rawTotal > 0 ? Number((rawTotal / qty).toFixed(4)) : 0;
+            const totalCost = rawTotal > 0 ? rawTotal : Number((qty * unitCost).toFixed(2));
+            return {
+              code: String(it.code || `NF-${idx + 1}`).trim(),
+              ean: String(it.ean || '').replace(/\D/g, ''),
+              name: String(it.name || '').trim(),
+              ncm: String(it.ncm || '').replace(/\D/g, '').slice(0, 8),
+              unit: String(it.unit || 'UN').trim().toUpperCase().slice(0, 6) || 'UN',
+              qty,
+              unitCost,
+              totalCost,
+            };
+          });
+
+        if (!normalizedItems.length) {
+          res.status(400).json({
+            error:
+              'Nenhum item de produto foi identificado na nota fiscal. Tente outra foto mais focada na tabela de produtos ou envie o PDF original.',
+          });
+          return;
+        }
+
+        const cleanKey = String(parsed.nfeKey || '').replace(/\D/g, '');
+        const cleanNumber = String(parsed.nfeNumber || '').trim() || 'S/N';
+        const rawCnpjDigits = String(parsed.supplier?.cnpj || '').replace(/\D/g, '');
+        const formattedCnpj =
+          rawCnpjDigits.length === 14
+            ? `${rawCnpjDigits.slice(0, 2)}.${rawCnpjDigits.slice(2, 5)}.${rawCnpjDigits.slice(5, 8)}/${rawCnpjDigits.slice(8, 12)}-${rawCnpjDigits.slice(12, 14)}`
+            : String(parsed.supplier?.cnpj || '').trim();
+
+        const computedTotal =
+          Math.max(0, Number(parsed.totalValue) || 0) ||
+          Number(normalizedItems.reduce((acc, it) => acc + it.totalCost, 0).toFixed(2));
+
+        res.json({
+          ok: true,
+          sourceType: isPdf ? 'pdf' : 'foto',
+          nfeKey: cleanKey || `${isPdf ? 'PDF' : 'FOTO'}-${cleanNumber}-${Date.now()}`,
+          nfeNumber: cleanNumber,
+          issueDate: String(parsed.issueDate || '').trim(),
+          supplier: {
+            cnpj: formattedCnpj,
+            name: String(parsed.supplier?.name || parsed.supplier?.tradeName || 'Fornecedor da Nota').trim(),
+            tradeName: String(parsed.supplier?.tradeName || parsed.supplier?.name || '').trim(),
+            phone: String(parsed.supplier?.phone || '').trim(),
+            address: String(parsed.supplier?.address || '').trim(),
+          },
+          items: normalizedItems,
+          totalValue: computedTotal,
+        });
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (
+          errMsg.includes('API_KEY_INVALID') ||
+          errMsg.includes('PERMISSION_DENIED') ||
+          errMsg.includes('401') ||
+          errMsg.includes('403')
+        ) {
+          res.status(401).json({
+            error: 'Chave GEMINI_API_KEY inválida ou sem autorização. Verifique em Settings > Secrets.',
+          });
+          return;
+        }
+        if (errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('429')) {
+          res.status(429).json({
+            error: 'Limite temporário de solicitações da IA atingido. Aguarde alguns segundos e tente novamente.',
+          });
+          return;
+        }
+        if (errMsg.includes('503') || errMsg.includes('UNAVAILABLE')) {
+          res.status(503).json({
+            error: 'Serviço de leitura temporariamente indisponível. Tente novamente em instantes.',
+          });
+          return;
+        }
+        console.error('Invoice media parse error:', errMsg);
+        res.status(502).json({
+          error: 'Não foi possível ler os dados da nota fiscal enviada. Tente novamente.',
+        });
+      }
+    }
+  );
 
   app.options('/api/*', (_req, res) => {
     res.sendStatus(204);

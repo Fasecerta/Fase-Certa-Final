@@ -18,44 +18,13 @@ import {
   erpSetDoc,
   erpUpdateDoc,
   erpWriteBatch,
-  getApiAuthHeaders,
   isOperatorSession,
 } from '../lib/erpDb';
 import { OperationType, handleDbError as handleFirestoreError } from '../lib/erpDb';
 import { formatBRL, formatLocation, generateDocId } from '../lib/format';
 import { Brand, Product, StockAudit, STORE_NICHES, Supplier } from '../types/erp';
+import { InvoiceEntryPanel } from '../components/InvoiceEntryPanel';
 import { PrintDocumentPayload } from '../components/PrintCenter';
-
-interface XmlParsedItem {
-  code: string;
-  ean: string;
-  name: string;
-  ncm: string;
-  unit: string;
-  qty: number;
-  unitCost: number;
-  totalCost: number;
-  salePrice: number;
-  brandId: string;
-  aisle: string;
-  shelf: string;
-  bin: string;
-  minStock: number;
-}
-
-interface XmlParsedResult {
-  nfeKey: string;
-  nfeNumber: string;
-  supplier: {
-    cnpj: string;
-    name: string;
-    tradeName: string;
-    phone: string;
-    address: string;
-  };
-  items: XmlParsedItem[];
-  totalValue: number;
-}
 
 export function StockModule({
   products,
@@ -115,11 +84,6 @@ export function StockModule({
     address: '',
     notes: '',
   });
-
-  // Importação XML
-  const [xmlData, setXmlData] = useState<XmlParsedResult | null>(null);
-  const [xmlLoading, setXmlLoading] = useState(false);
-  const [xmlDefaultMargin, setXmlDefaultMargin] = useState(45);
 
   // Balanço de Estoque
   const [auditTitle, setAuditTitle] = useState(`Balanço Geral ${new Date().toLocaleDateString('pt-BR')}`);
@@ -306,153 +270,6 @@ export function StockModule({
     }
   };
 
-  const handleXmlFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setXmlLoading(true);
-    try {
-      const xmlContent = await file.text();
-      const headers = await getApiAuthHeaders();
-      const resp = await fetch('/api/fiscal/parse-nfe-xml', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ xmlContent }),
-      });
-      const json = await resp.json();
-      if (!resp.ok) {
-        onToast('error', json.error || 'Falha ao ler XML.');
-        return;
-      }
-      const mapped: XmlParsedResult = {
-        ...json,
-        items: (json.items as Array<Record<string, unknown>>).map((it) => {
-          const cost = Number(it.unitCost || 0);
-          return {
-            code: String(it.code || ''),
-            ean: String(it.ean || ''),
-            name: String(it.name || ''),
-            ncm: String(it.ncm || ''),
-            unit: String(it.unit || 'UN'),
-            qty: Number(it.qty || 1),
-            unitCost: cost,
-            totalCost: Number(it.totalCost || 0),
-            salePrice: Number((cost * (1 + xmlDefaultMargin / 100)).toFixed(2)),
-            brandId: '',
-            aisle: '',
-            shelf: '',
-            bin: '',
-            minStock: 3,
-          };
-        }),
-      };
-      setXmlData(mapped);
-      onToast('success', `XML NF-e ${mapped.nfeNumber} lido com ${mapped.items.length} item(ns).`);
-    } catch {
-      onToast('error', 'Erro de comunicação ao interpretar XML.');
-    } finally {
-      setXmlLoading(false);
-    }
-  };
-
-  const handleCommitXmlImport = async () => {
-    if (!xmlData || !currentUserUid || !canManage) return;
-    try {
-      const batch = erpWriteBatch();
-
-      const existingSup = suppliers.find(
-        (s) =>
-          (xmlData.supplier.cnpj && s.cnpj?.replace(/\D/g, '') === xmlData.supplier.cnpj.replace(/\D/g, '')) ||
-          s.name.toLowerCase() === xmlData.supplier.name.toLowerCase()
-      );
-      const supplierId = existingSup?.id || generateDocId('sup');
-      if (!existingSup) {
-        batch.set(erpDoc('suppliers', supplierId), {
-          name: xmlData.supplier.name,
-          cnpj: xmlData.supplier.cnpj,
-          phone: xmlData.supplier.phone,
-          email: '',
-          address: xmlData.supplier.address,
-          notes: 'Cadastrado automaticamente via importação XML NF-e',
-          createdAt: erpServerTimestamp(),
-          updatedAt: erpServerTimestamp(),
-        });
-      }
-
-      for (const item of xmlData.items) {
-        const brand = brands.find((b) => b.id === item.brandId);
-        const existingProd = products.find(
-          (p) =>
-            (item.ean && p.barcode === item.ean) ||
-            (item.code && p.sku.toLowerCase() === item.code.toLowerCase()) ||
-            p.name.toLowerCase() === item.name.toLowerCase()
-        );
-
-        if (existingProd) {
-          batch.update(erpDoc('products', existingProd.id), {
-            stockQty: existingProd.stockQty + item.qty,
-            costPrice: item.unitCost || existingProd.costPrice,
-            salePrice: item.salePrice || existingProd.salePrice,
-            aisle: item.aisle || existingProd.aisle || '',
-            shelf: item.shelf || existingProd.shelf || '',
-            bin: item.bin || existingProd.bin || '',
-            supplierId,
-            supplierName: xmlData.supplier.name,
-            updatedAt: erpServerTimestamp(),
-          });
-        } else {
-          const prodId = generateDocId('prod');
-          batch.set(erpDoc('products', prodId), {
-            sku: item.code || `XML-${Date.now().toString().slice(-4)}`,
-            barcode: item.ean || '',
-            name: item.name,
-            brandId: brand?.id || '',
-            brandName: brand?.name || '',
-            supplierId,
-            supplierName: xmlData.supplier.name,
-            ncm: item.ncm || '',
-            unit: item.unit || 'UN',
-            costPrice: item.unitCost,
-            salePrice: item.salePrice,
-            stockQty: item.qty,
-            minStock: item.minStock || 3,
-            idealStock: Math.max(item.qty, (item.minStock || 3) * 3),
-            aisle: item.aisle,
-            shelf: item.shelf,
-            bin: item.bin,
-            active: true,
-            createdAt: erpServerTimestamp(),
-            updatedAt: erpServerTimestamp(),
-          });
-        }
-      }
-
-      const importId = generateDocId('xml');
-      batch.set(erpDoc('xml_imports', importId), {
-        nfeKey: xmlData.nfeKey,
-        nfeNumber: xmlData.nfeNumber,
-        supplierId,
-        supplierName: xmlData.supplier.name,
-        supplierCnpj: xmlData.supplier.cnpj,
-        totalValue: xmlData.totalValue,
-        itemCount: xmlData.items.length,
-        importedByUid: currentUserUid,
-        importedByName: currentUserName || 'Operador',
-        createdAt: erpServerTimestamp(),
-      });
-
-      await batch.commit();
-      onToast('success', 'NF-e importada! Fornecedor, produtos e endereços atualizados no estoque.');
-      setXmlData(null);
-      setTab('produtos');
-    } catch (err) {
-      if (isOperatorSession()) {
-        onToast('error', err instanceof Error ? err.message : 'Erro ao importar NF-e XML.');
-      } else {
-        handleFirestoreError(err, OperationType.WRITE, 'xml_imports');
-      }
-    }
-  };
-
   const handleSaveAudit = async () => {
     if (!canBalance || !currentUserUid || !products.length) return;
     setSavingAudit(true);
@@ -521,7 +338,7 @@ export function StockModule({
         <div className="inline-flex flex-wrap gap-1 p-1 bg-slate-200/70 rounded-xl">
           {[
             { id: 'produtos', label: 'Produtos & Endereços', icon: Package },
-            { id: 'xml', label: 'Importar XML NF-e', icon: FileUp },
+            { id: 'xml', label: 'Entrada NF-e (Foto / PDF / XML)', icon: FileUp },
             { id: 'marcas', label: 'Marcas & Fornecedores', icon: Tag },
             { id: 'balanco', label: 'Balanço de Estoque', icon: ClipboardCheck },
             { id: 'compras', label: `Lista de Compra (${lowStockItems.length})`, icon: ShoppingCart },
@@ -853,7 +670,7 @@ export function StockModule({
                   {filteredProducts.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-slate-500">
-                        Nenhum produto encontrado. Cadastre manualmente ou importe uma NF-e via XML.
+                        Nenhum produto encontrado. Cadastre manualmente ou dê entrada por Foto, PDF ou XML.
                       </td>
                     </tr>
                   ) : (
@@ -912,190 +729,16 @@ export function StockModule({
         </div>
       )}
 
-      {/* TAB 2: IMPORTAR XML NF-e */}
+      {/* TAB 2: ENTRADA DE NOTAS (FOTO, PDF OU XML) */}
       {tab === 'xml' && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
-            <div>
-              <h3 className="text-base font-bold text-navy-900">Entrada de Nota Fiscal via XML</h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Importe o arquivo .xml do fornecedor para cadastrar fornecedor, atualizar saldos e endereçar produtos nas prateleiras.
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <label className="text-xs text-slate-600 flex items-center gap-2">
-                Margem padrão (%):
-                <input
-                  type="number"
-                  value={xmlDefaultMargin}
-                  onChange={(e) => setXmlDefaultMargin(Number(e.target.value) || 0)}
-                  className="w-16 px-2 py-1 rounded-lg border border-slate-300 font-mono text-xs"
-                />
-              </label>
-              <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-navy-900 hover:bg-navy-800 text-white text-xs font-bold cursor-pointer transition-colors">
-                <FileUp className="w-4 h-4 text-gold-400" />
-                {xmlLoading ? 'Lendo XML...' : 'Selecionar XML NF-e'}
-                <input
-                  type="file"
-                  accept=".xml,text/xml,application/xml"
-                  onChange={handleXmlFileChange}
-                  className="hidden"
-                  disabled={!canManage || xmlLoading}
-                />
-              </label>
-            </div>
-          </div>
-
-          {!xmlData ? (
-            <div className="py-12 text-center border-2 border-dashed border-slate-200 rounded-xl space-y-2">
-              <FileUp className="w-8 h-8 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-700">
-                Selecione o arquivo XML da NF-e de compra para conferir e dar entrada.
-              </p>
-              <p className="text-xs text-slate-500">
-                O fornecedor e os produtos são extraídos automaticamente do XML padrão SEFAZ.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-                <div>
-                  <span className="text-slate-500">NF-e / Chave</span>
-                  <p className="font-bold text-navy-900">NF {xmlData.nfeNumber}</p>
-                  <p className="font-mono text-[11px] text-slate-600 break-all">{xmlData.nfeKey}</p>
-                </div>
-                <div>
-                  <span className="text-slate-500">Fornecedor Extraído</span>
-                  <p className="font-bold text-slate-900">{xmlData.supplier.name}</p>
-                  <p className="font-mono text-slate-600">{xmlData.supplier.cnpj}</p>
-                </div>
-                <div className="md:text-right">
-                  <span className="text-slate-500">Total da Nota</span>
-                  <p className="text-lg font-mono font-bold text-navy-900 tabular-nums">
-                    {formatBRL(xmlData.totalValue)}
-                  </p>
-                </div>
-              </div>
-
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-navy-900 text-white">
-                      <th className="py-2.5 px-3">Produto</th>
-                      <th className="py-2.5 px-3">Marca</th>
-                      <th className="py-2.5 px-3 text-right">Qtd</th>
-                      <th className="py-2.5 px-3 text-right">Custo Un.</th>
-                      <th className="py-2.5 px-3 text-right">Preço Venda</th>
-                      <th className="py-2.5 px-3">Rua</th>
-                      <th className="py-2.5 px-3">Prat.</th>
-                      <th className="py-2.5 px-3">Box</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {xmlData.items.map((item, idx) => (
-                      <tr key={idx}>
-                        <td className="py-2.5 px-3">
-                          <p className="font-semibold text-slate-900">{item.name}</p>
-                          <p className="font-mono text-[10px] text-slate-500">
-                            Cód {item.code} · NCM {item.ncm || '—'}
-                          </p>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <select
-                            value={item.brandId}
-                            onChange={(e) => {
-                              const copy = [...xmlData.items];
-                              copy[idx] = { ...item, brandId: e.target.value };
-                              setXmlData({ ...xmlData, items: copy });
-                            }}
-                            className="px-2 py-1 rounded border border-slate-300 bg-white text-xs"
-                          >
-                            <option value="">Sem marca</option>
-                            {brands.map((b) => (
-                              <option key={b.id} value={b.id}>{b.name}</option>
-                            ))}
-                          </select>
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                          {item.qty} {item.unit}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                          {formatBRL(item.unitCost)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          <input
-                            type="number"
-                            step="0.01"
-                            value={item.salePrice}
-                            onChange={(e) => {
-                              const copy = [...xmlData.items];
-                              copy[idx] = { ...item, salePrice: Number(e.target.value) };
-                              setXmlData({ ...xmlData, items: copy });
-                            }}
-                            className="w-24 px-2 py-1 rounded border border-slate-300 text-right font-mono"
-                          />
-                        </td>
-                        <td className="py-2.5 px-2">
-                          <input
-                            value={item.aisle}
-                            onChange={(e) => {
-                              const copy = [...xmlData.items];
-                              copy[idx] = { ...item, aisle: e.target.value };
-                              setXmlData({ ...xmlData, items: copy });
-                            }}
-                            placeholder="A1"
-                            className="w-14 px-2 py-1 rounded border border-slate-300 text-xs"
-                          />
-                        </td>
-                        <td className="py-2.5 px-2">
-                          <input
-                            value={item.shelf}
-                            onChange={(e) => {
-                              const copy = [...xmlData.items];
-                              copy[idx] = { ...item, shelf: e.target.value };
-                              setXmlData({ ...xmlData, items: copy });
-                            }}
-                            placeholder="P2"
-                            className="w-14 px-2 py-1 rounded border border-slate-300 text-xs"
-                          />
-                        </td>
-                        <td className="py-2.5 px-2">
-                          <input
-                            value={item.bin}
-                            onChange={(e) => {
-                              const copy = [...xmlData.items];
-                              copy[idx] = { ...item, bin: e.target.value };
-                              setXmlData({ ...xmlData, items: copy });
-                            }}
-                            placeholder="B01"
-                            className="w-14 px-2 py-1 rounded border border-slate-300 text-xs"
-                          />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="flex justify-end gap-3">
-                <button
-                  type="button"
-                  onClick={() => setXmlData(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700"
-                >
-                  Descartar
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCommitXmlImport}
-                  className="px-5 py-2.5 rounded-xl bg-gold-400 hover:bg-gold-300 text-navy-900 text-xs font-bold"
-                >
-                  Confirmar Entrada no Estoque
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+        <InvoiceEntryPanel
+          products={products}
+          brands={brands}
+          suppliers={suppliers}
+          canManage={canManage}
+          onToast={onToast}
+          onCompleted={() => setTab('produtos')}
+        />
       )}
 
       {/* TAB 3: MARCAS & FORNECEDORES */}
